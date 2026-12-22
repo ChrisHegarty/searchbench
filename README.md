@@ -141,6 +141,14 @@ All published results were measured on the same machine class:
 
 Each engine runs alone on the VM and may use all of its CPUs and memory.
 
+The driver records the machine of every run in a `hardware` object in the
+results file and in the load record: `cpu_platform`, `cpu_model`, `vcpus`,
+`memory_gib`, `machine_type` and `arch` (unknown values are `null`). On GCP the
+CPU platform comes from the metadata server, because `lscpu` does not tell
+Cascade Lake from Ice Lake and N2 gives you either unless you ask for a minimum
+platform (`--min-cpu-platform="Intel Ice Lake"`). Hostname, instance id, project
+and zone are not recorded.
+
 ## License
 
 Apache-2.0. OTel-logs corpus + TextBench-derived queries (Apache-2.0);

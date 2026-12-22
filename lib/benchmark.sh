@@ -337,6 +337,53 @@ get_os_name() {
     fi
 }
 
+# One-line JSON object describing the machine this run measured on, so a result
+# can be compared (or explained) later. The CPU matters: the same code on the
+# same VM type differs by 35-45% between GCP's Cascade Lake and Ice Lake, and
+# `lscpu` does not say which one you got -- only the metadata server does.
+#   cpu_platform  GCP metadata cpuPlatform ("Intel Ice Lake"); null off GCP
+#   cpu_model     "Model name" from lscpu / /proc/cpuinfo / sysctl
+#   vcpus         logical CPUs visible to this run
+#   memory_gib    physical memory, one decimal
+#   machine_type  GCP machine type ("n2-standard-32"); null off GCP
+#   arch          uname -m
+# Deliberately no hostname, instance id, project or zone: these records are
+# committed to a public repo. Missing values are null, never a failure.
+get_hardware() {
+    local plat="" mtype="" meta model="" vcpus="" mem_kib="" arch
+    if command -v curl >/dev/null 2>&1; then
+        meta=$(curl -fs --connect-timeout 1 -m 2 -H 'Metadata-Flavor: Google' \
+                 'http://metadata.google.internal/computeMetadata/v1/instance/?recursive=true' 2>/dev/null || true)
+        if [[ -n "$meta" ]]; then
+            plat=$(jq -r '.cpuPlatform // empty' <<<"$meta" 2>/dev/null || true)
+            mtype=$(jq -r '.machineType // empty' <<<"$meta" 2>/dev/null || true)
+            mtype="${mtype##*/}"   # drops projects/<number>/machineTypes/
+        fi
+    fi
+    if command -v lscpu >/dev/null 2>&1; then
+        model=$(lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -n1)
+    fi
+    [[ -n "$model" || ! -r /proc/cpuinfo ]] || \
+        model=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n1)
+    [[ -n "$model" ]] || model=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
+    vcpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || true)
+    if [[ -r /proc/meminfo ]]; then
+        mem_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    else
+        mem_kib=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1024 ))
+    fi
+    arch=$(uname -m)
+    jq -nc --arg plat "$plat" --arg model "$model" --arg vcpus "$vcpus" \
+           --arg mem "${mem_kib:-0}" --arg mtype "$mtype" --arg arch "$arch" \
+        '{cpu_platform: (if $plat == "" then null else $plat end),
+          cpu_model:    (if $model == "" or $model == "-" then null else $model end),
+          vcpus:        (if $vcpus == "" then null else ($vcpus | tonumber) end),
+          memory_gib:   (if ($mem | tonumber) == 0 then null
+                         else (($mem | tonumber) / 1048576 * 10 | round / 10) end),
+          machine_type: (if $mtype == "" then null else $mtype end),
+          arch:         $arch}'
+}
+
 # Assemble results JSON to $1 from main()'s (possibly partial) accumulators.
 # Called after load and after EVERY query so a mid-run crash leaves valid JSON
 # (main writes .partial.json, copies to final only at the end). Reads main()'s
@@ -346,16 +393,17 @@ get_os_name() {
 # absolute paths: these records are committed to a public repo, and the corpus
 # root is operator-specific noise -- `dataset` already says which corpus it was.
 write_load_record() {
-    local secs="$1" size="$2" ver="$3" os="$4" day="$5"
+    local secs="$1" size="$2" ver="$3" os="$4" day="$5" hw="${6:-null}"
     mkdir -p "$LOAD_DIR"
     jq -n --arg engine   "$ENGINE_NAME"           --arg dataset "$SEARCHBENCH_DATASET" \
           --arg build    "${SEARCHBENCH_BUILD:-}" --arg ev      "$ver" \
           --arg os       "$os"                    --arg date    "$day" \
           --arg loaded_by "$SEARCHBENCH_QUERIES" \
           --argjson load_time "$secs"             --argjson data_size "$size" \
+          --argjson hardware "$hw" \
           '{engine:$engine, dataset:$dataset, build:$build, engine_version:$ev,
             load_time:$load_time, data_size:$data_size,
-            os:$os, date:$date, loaded_by:$loaded_by}' \
+            os:$os, hardware:$hardware, date:$date, loaded_by:$loaded_by}' \
         > "$LOAD_RECORD"
     log "load record -> $LOAD_RECORD"
 }
@@ -396,6 +444,7 @@ write_json() {
         printf '  "system": %s,\n'    "$sys"
         printf '  "version": %s,\n'   "$ver"
         printf '  "os": %s,\n'        "$os"
+        printf '  "hardware": %s,\n'  "${hardware:-null}"
         printf '  "date": %s,\n'      "$dt"
         printf '  "dataset": %s,\n'   "$dset"
         printf '  "tags": %s,\n'      "$ENGINE_TAGS"
@@ -448,11 +497,13 @@ main() {
 
     # Determined before the load so the load record can carry it: which engine
     # build actually produced these numbers.
-    local version os_name date_str
+    local version os_name date_str hardware
     version=$(get_version)
     os_name=$(get_os_name)
     date_str=$(date +%F)
+    hardware=$(get_hardware)
     log "version: $version  os: $os_name  date: $date_str"
+    log "hardware: $hardware"
     [[ -n "$SEARCHBENCH_BUILD" ]] && log "build label       : $SEARCHBENCH_BUILD"
 
     local load_secs data_size
@@ -481,7 +532,7 @@ main() {
         fi
 
         # This run built the index, so it owns the record.
-        write_load_record "$load_secs" "$data_size" "$version" "$os_name" "$date_str"
+        write_load_record "$load_secs" "$data_size" "$version" "$os_name" "$date_str" "$hardware"
     else
         # Query-only: this run built nothing, so it inherits the build's cost from
         # the load record rather than scavenging another variant's results file.
